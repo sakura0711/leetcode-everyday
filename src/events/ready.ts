@@ -18,7 +18,12 @@ export default defineEvent({
   once: true,
   async execute(ctx, client: Client<true>) {
     console.log(`[ready] logged in as ${client.user.tag}`);
-    await registerSlashCommands(ctx, client);
+    try {
+      await registerSlashCommands(ctx, client);
+    } catch (err) {
+      // Previously registered commands keep working, so the daily schedule must still start.
+      console.error('[ready] command registration failed', err);
+    }
     ctx.daily.start();
   },
 });
