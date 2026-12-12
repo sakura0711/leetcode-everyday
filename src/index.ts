@@ -1,4 +1,4 @@
-import { Client, GatewayIntentBits } from 'discord.js';
+import { Client, Events, GatewayIntentBits } from 'discord.js';
 import { loadConfig } from './config.js';
 import type { BotContext } from './context.js';
 import { createDatabase } from './db/database.js';
@@ -13,6 +13,8 @@ async function main(): Promise<void> {
     difficultyPool: config.defaultDifficultyPool,
   });
   const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+  // An 'error' event without a listener is thrown and would take the whole process down.
+  client.on(Events.Error, (err) => console.error('[discord] client error', err));
 
   const ctx = {
     client,
