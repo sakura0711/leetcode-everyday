@@ -1,0 +1,21 @@
+# Fixed project name so the data volume is always called leetcode-daily-bot_bot-data,
+# whatever the folder is named.
+name: leetcode-daily-bot
+
+services:
+  bot:
+    build: .
+    image: leetcode-daily-bot:latest
+    container_name: leetcode-daily-bot
+    restart: unless-stopped
+    # Secrets and tunables come from .env (see .env.example). Values below win over .env.
+    env_file: .env
+    environment:
+      DATABASE_PATH: /app/data/bot.db
+      TZ: Asia/Taipei
+    volumes:
+      # Named volume: the SQLite database survives rebuilds and `docker compose down`.
+      - bot-data:/app/data
+
+volumes:
+  bot-data:

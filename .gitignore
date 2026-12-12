@@ -1,0 +1,15 @@
+node_modules/
+dist/
+data/
+
+# env files: never commit real values
+.env
+.env.*
+*.env
+!.env.example
+
+# local database and logs
+*.db
+*.db-wal
+*.db-shm
+*.log
