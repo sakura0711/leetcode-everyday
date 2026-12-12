@@ -96,7 +96,12 @@ export function createSolveChecker(ctx: SolveCheckerContext, opts: { now?: () =>
     const outcome = await lookup(problem, link.leetcodeUsername);
     if (outcome.state === 'solved') {
       try {
-        ctx.db.solves.record({ guildId, dayKey: problem.dayKey, discordUserId: link.discordUserId, solvedAt: outcome.solvedAt });
+        // A forced rotation may have replaced the problem while LeetCode was answering. Records are keyed by
+        // dayKey only, so writing one now would credit the user with the new problem.
+        const current = ctx.db.daily.get(guildId, problem.dayKey);
+        if (!current || current.titleSlug === problem.titleSlug) {
+          ctx.db.solves.record({ guildId, dayKey: problem.dayKey, discordUserId: link.discordUserId, solvedAt: outcome.solvedAt });
+        }
       } catch (err) {
         console.error('[solve] failed to persist solve record', err);
       }

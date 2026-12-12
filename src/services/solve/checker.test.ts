@@ -76,6 +76,18 @@ describe('createSolveChecker', () => {
     assert.equal(lc.calls.length, 0);
   });
 
+  it('does not record a solve when the problem was replaced during the lookup', async () => {
+    db.daily.save(makeProblem());
+    link('1');
+    lc.behaviors.set('user_1', async () => {
+      db.daily.save(makeProblem({ titleSlug: 'add-two-numbers' }));
+      db.solves.clearDay(GUILD, '2025-12-11');
+      return [sub('two-sum', WS + 600), OLD];
+    });
+    await checker().checkGuild(GUILD);
+    assert.deepEqual(db.solves.listForDay(GUILD, '2025-12-11'), []);
+  });
+
   it('returns an empty user list when nobody is linked', async () => {
     const r = await checker().checkGuild(GUILD);
     assert.equal(r.problem?.titleSlug, 'two-sum');
