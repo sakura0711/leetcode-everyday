@@ -61,3 +61,30 @@ test('links and solves', () => {
   assert.equal(db.solves.listForDay('g1', 'd2').length, 1);
   db.close();
 });
+
+test('extras: stored beside the main problem, ordered, window follows the main row, solves per problem', () => {
+  const db = make();
+  const base = {
+    guildId: 'g1', dayKey: '2026-12-12', windowStart: 100, windowEnd: 200, frontendId: '1', title: 'T',
+    difficulty: 'EASY' as const, url: 'u', messageId: null,
+  };
+  db.daily.save({ ...base, titleSlug: 'main' });
+  db.extras.add({ ...base, titleSlug: 'x1', windowStart: 0, windowEnd: 0 });
+  db.extras.add({ ...base, titleSlug: 'x2' });
+  assert.deepEqual(db.extras.list('g1', '2026-12-12').map((p) => p.titleSlug), ['x1', 'x2']);
+  assert.equal(db.extras.list('g1', '2026-12-12')[0]?.windowStart, 100);
+  db.daily.save({ ...base, titleSlug: 'main', windowEnd: 999 });
+  assert.equal(db.extras.list('g1', '2026-12-12')[1]?.windowEnd, 999);
+  assert.deepEqual(db.extras.recentSlugs('g1', 5), ['x2', 'x1']);
+  db.extras.setMessageId('g1', '2026-12-12', 'x2', 'm9');
+  assert.equal(db.extras.list('g1', '2026-12-12')[1]?.messageId, 'm9');
+  assert.equal(db.daily.get('g1', '2026-12-12')?.titleSlug, 'main');
+
+  const rec = { guildId: 'g1', dayKey: '2026-12-12', discordUserId: 'u1', solvedAt: 150 };
+  assert.equal(db.extras.recordSolve({ ...rec, titleSlug: 'x1' }), true);
+  assert.equal(db.extras.recordSolve({ ...rec, titleSlug: 'x1' }), false);
+  assert.equal(db.extras.listSolves('g1', '2026-12-12', 'x1').length, 1);
+  assert.equal(db.extras.listSolves('g1', '2026-12-12', 'x2').length, 0);
+  assert.equal(db.solves.listForDay('g1', '2026-12-12').length, 0, 'extra solves do not count for the main problem');
+  db.close();
+});

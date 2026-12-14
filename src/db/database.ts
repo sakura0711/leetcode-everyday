@@ -38,6 +38,26 @@ CREATE TABLE IF NOT EXISTS solves (
   solved_at       INTEGER NOT NULL,
   PRIMARY KEY (guild_id, day_key, discord_user_id)
 );
+-- Extra problems added on top of the day's main problem. Their window is the main problem's window.
+CREATE TABLE IF NOT EXISTS extra_problems (
+  guild_id    TEXT NOT NULL,
+  day_key     TEXT NOT NULL,
+  title_slug  TEXT NOT NULL,
+  frontend_id TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  difficulty  TEXT NOT NULL,
+  url         TEXT NOT NULL,
+  message_id  TEXT,
+  PRIMARY KEY (guild_id, day_key, title_slug)
+);
+CREATE TABLE IF NOT EXISTS extra_solves (
+  guild_id        TEXT NOT NULL,
+  day_key         TEXT NOT NULL,
+  title_slug      TEXT NOT NULL,
+  discord_user_id TEXT NOT NULL,
+  solved_at       INTEGER NOT NULL,
+  PRIMARY KEY (guild_id, day_key, title_slug, discord_user_id)
+);
 `;
 
 export interface SettingsRepo {
@@ -73,11 +93,25 @@ export interface SolveRepo {
   clearDay(guildId: string, dayKey: string): number;
 }
 
+export interface ExtraRepo {
+  /** Store an extra problem of (guildId, dayKey). windowStart/windowEnd of the argument are ignored. */
+  add(problem: DailyProblem): void;
+  /** Extras of a day in the order they were added; windowStart/windowEnd come from the main problem. */
+  list(guildId: string, dayKey: string): DailyProblem[];
+  setMessageId(guildId: string, dayKey: string, titleSlug: string, messageId: string): void;
+  /** Most recently added extra slugs first; used to avoid repeats. */
+  recentSlugs(guildId: string, limit: number): string[];
+  /** Idempotent, like SolveRepo.record but per extra problem. */
+  recordSolve(rec: SolveRecord & { titleSlug: string }): boolean;
+  listSolves(guildId: string, dayKey: string, titleSlug: string): SolveRecord[];
+}
+
 export interface Repos {
   settings: SettingsRepo;
   daily: DailyRepo;
   links: LinkRepo;
   solves: SolveRepo;
+  extras: ExtraRepo;
   close(): void;
 }
 
@@ -268,5 +302,53 @@ export function createDatabase(path: string, defaults: Defaults): Repos {
     },
   };
 
-  return { settings, daily, links, solves, close: () => db.close() };
+  const extras: ExtraRepo = {
+    add(p) {
+      db.prepare(
+        `INSERT INTO extra_problems (guild_id, day_key, title_slug, frontend_id, title, difficulty, url, message_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(p.guildId, p.dayKey, p.titleSlug, p.frontendId, p.title, p.difficulty, p.url, p.messageId);
+    },
+    list(guildId, dayKey) {
+      const rows = db
+        .prepare(
+          `SELECT e.*, d.window_start, d.window_end FROM extra_problems e
+           JOIN daily_problems d ON d.guild_id = e.guild_id AND d.day_key = e.day_key
+           WHERE e.guild_id = ? AND e.day_key = ? ORDER BY e.rowid`,
+        )
+        .all(guildId, dayKey) as DailyRow[];
+      return rows.map(toDaily);
+    },
+    setMessageId(guildId, dayKey, titleSlug, messageId) {
+      db.prepare('UPDATE extra_problems SET message_id = ? WHERE guild_id = ? AND day_key = ? AND title_slug = ?').run(
+        messageId,
+        guildId,
+        dayKey,
+        titleSlug,
+      );
+    },
+    recentSlugs(guildId, limit) {
+      const rows = db
+        .prepare('SELECT title_slug FROM extra_problems WHERE guild_id = ? ORDER BY day_key DESC, rowid DESC LIMIT ?')
+        .all(guildId, limit) as { title_slug: string }[];
+      return rows.map((r) => r.title_slug);
+    },
+    recordSolve(rec) {
+      return (
+        db
+          .prepare(
+            'INSERT OR IGNORE INTO extra_solves (guild_id, day_key, title_slug, discord_user_id, solved_at) VALUES (?, ?, ?, ?, ?)',
+          )
+          .run(rec.guildId, rec.dayKey, rec.titleSlug, rec.discordUserId, rec.solvedAt).changes > 0
+      );
+    },
+    listSolves(guildId, dayKey, titleSlug) {
+      const rows = db
+        .prepare('SELECT * FROM extra_solves WHERE guild_id = ? AND day_key = ? AND title_slug = ? ORDER BY solved_at')
+        .all(guildId, dayKey, titleSlug) as { guild_id: string; day_key: string; discord_user_id: string; solved_at: number }[];
+      return rows.map((r) => ({ guildId: r.guild_id, dayKey: r.day_key, discordUserId: r.discord_user_id, solvedAt: r.solved_at }));
+    },
+  };
+
+  return { settings, daily, links, solves, extras, close: () => db.close() };
 }

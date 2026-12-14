@@ -51,6 +51,7 @@ const fakeDaily = (get: () => DailyProblem | null): DailyService => ({
   start() {}, stop() {}, reschedule() {},
   async ensureToday() { return get(); },
   async rotate() { throw new Error('unused'); },
+  async addExtra() { throw new Error('unused'); },
 });
 
 describe('createSolveChecker', () => {
@@ -72,7 +73,7 @@ describe('createSolveChecker', () => {
     problem = null;
     link('1');
     const r = await checker().checkGuild(GUILD);
-    assert.deepEqual(r, { problem: null, users: [] });
+    assert.deepEqual(r, { problem: null, users: [], extras: [] });
     assert.equal(lc.calls.length, 0);
   });
 

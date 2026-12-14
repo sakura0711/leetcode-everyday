@@ -6,6 +6,8 @@ import { formatTaipei } from '../../utils/time.js';
 
 export const TEXT = {
   replacedContent: '↻ 今日題目已更換',
+  extraContent: '＋ 今日加題',
+  extra: '加題',
   replaces: '取代：',
   replacedBy: '已更換為 ',
   originalMessage: '查看原訊息',
@@ -42,10 +44,13 @@ export interface EmbedOptions {
   replaces?: { problem: DailyProblem; messageUrl?: string };
   /** Jump link to the problem's own announcement (used by `/daily today`). */
   announcementUrl?: string;
+  /** 1-based number of an extra problem (`/daily add`). */
+  extraNumber?: number;
 }
 
 export function buildProblemEmbed(problem: DailyProblem, opts: EmbedOptions = {}): EmbedBuilder {
   let line = `${DIFFICULTY_LABEL[problem.difficulty]} · ${problem.dayKey}`;
+  if (opts.extraNumber !== undefined) line += ` · ${TEXT.extra} ${opts.extraNumber}`;
   if (opts.announcementUrl) line += ` · [${TEXT.announcement}](${opts.announcementUrl})`;
   const lines = [line];
   if (opts.replaces) {
@@ -74,6 +79,15 @@ export function buildAnnouncement(
   if (replaces) return { content: TEXT.replacedContent, embeds, allowedMentions: { parse: [] as never[] } };
   if (mentionRoleId) return { content: `<@&${mentionRoleId}>`, embeds, allowedMentions: { parse: [] as never[], roles: [mentionRoleId] } };
   return { embeds, allowedMentions: { parse: [] as never[] } };
+}
+
+/** Message body for an extra problem. Never pings anyone. */
+export function buildExtraAnnouncement(problem: DailyProblem, extraNumber: number) {
+  return {
+    content: TEXT.extraContent,
+    embeds: [buildProblemEmbed(problem, { extraNumber })],
+    allowedMentions: { parse: [] as never[] },
+  };
 }
 
 /** Edit payload that visibly retires the announcement of a replaced problem. */

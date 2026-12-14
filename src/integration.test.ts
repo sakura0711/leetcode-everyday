@@ -186,3 +186,29 @@ test('start() catches up an active guild with exactly one announcement, even acr
   assert.equal(t.sent.length, 1);
   t.ctx.daily.stop();
 });
+
+test('/daily add: the main problem stays, extras are judged separately and survive a forced rotate', async () => {
+  const t = setup();
+  t.db.settings.update('g1', { difficultyPool: ['EASY'] });
+  await t.ctx.daily.rotate('g1');
+  const main = t.db.daily.get('g1', '2026-12-11');
+  assert.ok(main);
+  const extra = await t.ctx.daily.addExtra('g1');
+  assert.ok(extra);
+  assert.notEqual(extra.titleSlug, main.titleSlug);
+  assert.equal(t.sent.length, 2, 'one main announcement plus one extra announcement');
+  assert.equal(t.db.daily.get('g1', '2026-12-11')?.titleSlug, main.titleSlug);
+  assert.equal(t.db.daily.get('g1', '2026-12-11')?.messageId, main.messageId);
+
+  t.db.links.set('g1', 'alice-id', 'alice');
+  // alice solved only the extra one.
+  t.acByUser.set('alice', [ac(extra.titleSlug, '2026-12-11T09:30:00+08:00'), ac('older', '2026-12-09T12:00:00+08:00')]);
+  const report = await t.checker.checkGuild('g1');
+  assert.equal(report.users[0]?.state, 'not_solved', 'main problem');
+  assert.equal(report.extras?.[0]?.problem.titleSlug, extra.titleSlug);
+  assert.equal(report.extras?.[0]?.users[0]?.state, 'solved', 'extra problem');
+
+  const replaced = await t.ctx.daily.rotate('g1', { force: true });
+  assert.notEqual(replaced?.titleSlug, extra.titleSlug);
+  assert.deepEqual(t.db.extras.list('g1', '2026-12-11').map((p) => p.titleSlug), [extra.titleSlug]);
+});

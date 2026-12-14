@@ -111,4 +111,13 @@ export interface DailyService {
    * force === true replaces an existing problem of the current window.
    */
   rotate(guildId: string, opts?: { force?: boolean; announce?: boolean }): Promise<DailyProblem | null>;
+  /**
+   * Add one EXTRA problem to the current day and post it, leaving the main problem and earlier extras
+   * untouched. Makes sure the main problem exists (and is announced) first. Returns null when the day
+   * already has MAX_EXTRAS_PER_DAY extras or no unused problem can be picked.
+   */
+  addExtra(guildId: string): Promise<DailyProblem | null>;
 }
+
+/** Upper bound of extra problems per guild per day (spam guard). */
+export const MAX_EXTRAS_PER_DAY = 5;

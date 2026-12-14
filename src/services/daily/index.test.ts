@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, test } from 'node:test';
-import type { GuildSettings } from '../../types.js';
+import { MAX_EXTRAS_PER_DAY, type GuildSettings } from '../../types.js';
 import { BACKOFF_MS } from './index.js';
 import { nextRotationFor } from './window.js';
 import { CHANNEL, GUILD, at, discordError, makeHarness, sentTitle, type Harness } from './testkit.js';
@@ -660,5 +660,138 @@ describe('forced replacement presentation', () => {
     await h.advanceTo(at('2026-12-12T08:01:00+08:00'));
     assert.equal(h.discord.sent[2]!.payload.content, '<@&777>');
     assert.equal(h.discord.edits.length, 1);
+  });
+});
+
+describe('extra problems (/daily add)', () => {
+  const extrasOf = (dayKey = '2026-12-11') => h.db.extras.list(GUILD, dayKey);
+  const embedOf = (i: number) => h.discord.sent[i]!.payload.embeds[0]!.toJSON() as Record<string, any>;
+
+  async function running(opts: { settings?: Partial<GuildSettings>; easy?: number } = {}) {
+    h = makeHarness({ startIso: '2026-12-11T10:00:00+08:00', ...opts });
+    h.svc.start();
+    await h.settle();
+    return today()!;
+  }
+
+  test('main problem, its solves and the timer are untouched', async () => {
+    const main = await running({ settings: { mentionRoleId: '777' } });
+    h.db.solves.record({ guildId: GUILD, dayKey: main.dayKey, discordUserId: 'u1', solvedAt: 5 });
+    const timers = h.pending();
+    const extra = (await h.svc.addExtra(GUILD))!;
+
+    assert.deepEqual(today(), main);
+    assert.equal(h.db.solves.listForDay(GUILD, main.dayKey).length, 1);
+    assert.deepEqual(h.pending(), timers);
+    assert.equal(h.discord.edits.length, 0);
+    assert.notEqual(extra.titleSlug, main.titleSlug);
+    assert.equal(extra.messageId, 'm2');
+    assert.equal(extra.windowStart, main.windowStart);
+    assert.equal(extra.windowEnd, main.windowEnd);
+  });
+
+  test('announcement: same quiet style, numbered, no role ping', async () => {
+    await running({ settings: { mentionRoleId: '777' } });
+    const extra = (await h.svc.addExtra(GUILD))!;
+    const msg = h.discord.sent[1]!;
+    assert.equal(msg.payload.content, '＋ 今日加題');
+    assert.deepEqual(msg.payload.allowedMentions, { parse: [] });
+    const e = embedOf(1);
+    assert.equal(e.title, `#${extra.frontendId} ${extra.title}`);
+    assert.equal(e.description, '簡單 · 2026-12-11 · 加題 1');
+    assert.equal(e.footer.text, embedOf(0).footer.text);
+    assert.equal(e.color, 0x5b8a72);
+  });
+
+  test('several adds keep order, never duplicate, and stop at the limit', async () => {
+    const main = await running();
+    for (let i = 0; i < MAX_EXTRAS_PER_DAY; i++) assert.ok(await h.svc.addExtra(GUILD));
+    assert.equal(await h.svc.addExtra(GUILD), null);
+    const slugs = extrasOf().map((p) => p.titleSlug);
+    assert.equal(slugs.length, MAX_EXTRAS_PER_DAY);
+    assert.equal(new Set([main.titleSlug, ...slugs]).size, MAX_EXTRAS_PER_DAY + 1);
+    assert.deepEqual(h.discord.sent.slice(1).map(sentTitle), extrasOf().map((p) => `#${p.frontendId} ${p.title}`));
+    assert.match(embedOf(MAX_EXTRAS_PER_DAY).description, /加題 5$/);
+  });
+
+  test('concurrent adds do not pick the same problem', async () => {
+    await running();
+    await Promise.all([h.svc.addExtra(GUILD), h.svc.addExtra(GUILD), h.svc.addExtra(GUILD)]);
+    assert.equal(new Set(extrasOf().map((p) => p.titleSlug)).size, 3);
+  });
+
+  test('exhausted pool: never repeats a problem of today, returns null and saves nothing', async () => {
+    await running({ easy: 2 });
+    assert.ok(await h.svc.addExtra(GUILD));
+    assert.equal(await h.svc.addExtra(GUILD), null);
+    assert.equal(extrasOf().length, 1);
+    assert.equal(h.discord.sent.length, 2);
+  });
+
+  test('a day with no problem yet announces the main problem first, then the extra', async () => {
+    h = makeHarness({ startIso: '2026-12-11T10:00:00+08:00', settings: { mentionRoleId: '777' } });
+    const extra = await h.svc.addExtra(GUILD);
+    assert.equal(h.discord.sent.length, 2);
+    assert.equal(h.discord.sent[0]!.payload.content, '<@&777>');
+    assert.equal(h.discord.sent[1]!.payload.content, '＋ 今日加題');
+    assert.equal(today()?.messageId, 'm1');
+    assert.equal(extra?.messageId, 'm2');
+    h.svc.start();
+    await h.settle();
+    assert.equal(h.discord.sent.length, 2, 'catch-up does not re-announce');
+  });
+
+  test('main announcement failing transiently: no extra is added before it', async () => {
+    h = makeHarness({ startIso: '2026-12-11T10:00:00+08:00' });
+    h.discord.sendErrors.push(new Error('socket hang up'));
+    assert.equal(await h.svc.addExtra(GUILD), null);
+    assert.equal(extrasOf().length, 0);
+  });
+
+  test('LeetCode failure saves nothing and leaves the day and timer alone', async () => {
+    const main = await running();
+    const timers = h.pending();
+    h.leetcode.down = true;
+    assert.equal(await h.svc.addExtra(GUILD), null);
+    assert.equal(extrasOf().length, 0);
+    assert.deepEqual(today(), main);
+    assert.deepEqual(h.pending(), timers);
+    assert.equal(h.discord.sent.length, 1);
+  });
+
+  test('post failure keeps the extra unannounced, with no retry', async () => {
+    await running();
+    const timers = h.pending();
+    h.discord.sendErrors.push(new Error('socket hang up'));
+    const extra = await h.svc.addExtra(GUILD);
+    assert.equal(extra?.messageId, null);
+    assert.equal(extrasOf().length, 1);
+    assert.deepEqual(h.pending(), timers);
+    await h.advanceTo(at('2026-12-11T12:00:00+08:00'));
+    assert.equal(h.discord.sent.length, 1);
+  });
+
+  test('force rotate replaces only the main problem, never with one of the extras', async () => {
+    const main = await running({ easy: 3 });
+    const extra = (await h.svc.addExtra(GUILD))!;
+    h.db.extras.recordSolve({ guildId: GUILD, dayKey: main.dayKey, titleSlug: extra.titleSlug, discordUserId: 'u1', solvedAt: 5 });
+    for (let i = 0; i < 4; i++) {
+      const forced = (await h.svc.rotate(GUILD, { force: true }))!;
+      assert.notEqual(forced.titleSlug, extra.titleSlug);
+    }
+    assert.deepEqual(extrasOf().map((p) => [p.titleSlug, p.messageId]), [[extra.titleSlug, extra.messageId]]);
+    assert.equal(h.db.extras.listSolves(GUILD, main.dayKey, extra.titleSlug).length, 1);
+    assert.ok(h.discord.edits.every((e) => e.id !== extra.messageId), 'extra messages are never retired');
+  });
+
+  test('extras expire with the day: the next rotation posts one problem and avoids past extras', async () => {
+    const main = await running({ easy: 4 });
+    const extra = (await h.svc.addExtra(GUILD))!;
+    await h.advanceTo(at('2026-12-12T08:01:00+08:00'));
+    assert.equal(h.discord.sent.length, 3);
+    const next = today()!;
+    assert.equal(next.dayKey, '2026-12-12');
+    assert.equal(extrasOf('2026-12-12').length, 0);
+    assert.ok(![main.titleSlug, extra.titleSlug].includes(next.titleSlug));
   });
 });

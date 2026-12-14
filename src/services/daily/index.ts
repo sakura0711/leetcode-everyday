@@ -57,11 +57,20 @@
 // problem stays saved (messageId null, so a restart or reschedule tries again) and nothing is retried in
 // a loop; other Discord errors (network, 5xx) use the same backoff as LeetCode failures.
 //
+// ── Extra problems (/daily add) ─────────────────────────────────────────────────────────────────
+// `addExtra` adds one more problem to the current day (at most MAX_EXTRAS_PER_DAY), stored in
+// `db.extras` under the main problem's dayKey and sharing its window. It first makes sure the main problem
+// exists and is announced (like a non-forced rotate); if that announcement fails transiently, nothing is
+// added. It never edits or re-posts the main problem or earlier extras, never clears solves and never
+// pings a role. A LeetCode failure or an exhausted pool saves nothing. A failed post keeps the extra saved
+// with messageId null and is not retried. Extras expire with the day: the automatic rotation posts exactly
+// one problem. A forced rotate replaces only the main problem (the new one never duplicates an extra).
+//
 // `now` (ms, like Date.now), `random` and `log` are injectable for tests.
 import type { BotContext } from '../../context.js';
-import type { DailyProblem, DailyService, GuildSettings } from '../../types.js';
-import { buildAnnouncement, buildRetiredMessage, messageUrl } from './embed.js';
-import { pickProblem } from './picker.js';
+import { MAX_EXTRAS_PER_DAY, type DailyProblem, type DailyService, type GuildSettings } from '../../types.js';
+import { buildAnnouncement, buildExtraAnnouncement, buildRetiredMessage, messageUrl } from './embed.js';
+import { pickProblem, type PickConstraints } from './picker.js';
 import { firstBoundaryAfter, resolveWindow } from './window.js';
 
 export { nextRotationFor } from './window.js';
@@ -144,17 +153,22 @@ export function createDailyService(ctx: BotContext, opts: DailyServiceOptions = 
     timers.set(guildId, timer);
   }
 
+  const pick = (settings: GuildSettings, constraints: PickConstraints) =>
+    pickProblem({ leetcode: ctx.leetcode, daily: ctx.db.daily, extras: ctx.db.extras, random }, settings, constraints);
+
+  const extraSlugs = (guildId: string, dayKey: string): string[] =>
+    ctx.db.extras.list(guildId, dayKey).map((p) => p.titleSlug);
+
   /** Saved problem of the current window, or a freshly picked one (not announced). Throws on LeetCode failure. */
   async function getOrCreate(guildId: string, force: boolean): Promise<DailyProblem> {
     const before = ctx.db.settings.get(guildId);
     const current = resolveWindow(ctx.db.daily, guildId, before.rotateHour, nowS()).existing;
     if (current && !force) return current;
 
-    const picked = await pickProblem(
-      { leetcode: ctx.leetcode, daily: ctx.db.daily, random },
-      before,
-      current ? [current.titleSlug] : [],
-    );
+    const picked = await pick(before, {
+      never: current ? extraSlugs(guildId, current.dayKey) : [],
+      avoid: current ? [current.titleSlug] : [],
+    });
 
     // Resolve the window again: the clock and the settings may have moved while LeetCode answered.
     const settings = ctx.db.settings.get(guildId);
@@ -186,6 +200,16 @@ export function createDailyService(ctx: BotContext, opts: DailyServiceOptions = 
     return problem;
   }
 
+  /** The configured channel if it is a text channel of this guild, else null. Throws on fetch errors. */
+  async function fetchChannel(guildId: string, channelId: string) {
+    const channel = await ctx.client.channels.fetch(channelId);
+    if (!channel || !channel.isTextBased() || channel.isDMBased() || !('send' in channel) || channel.guildId !== guildId) {
+      log.warn(`[daily] ${guildId}: channel ${channelId} is missing or not a guild text channel`);
+      return null;
+    }
+    return channel;
+  }
+
   /** Posts the problem unless it was already announced. Never throws. */
   async function announce(problem: DailyProblem): Promise<AnnounceResult> {
     const { guildId } = problem;
@@ -196,11 +220,8 @@ export function createDailyService(ctx: BotContext, opts: DailyServiceOptions = 
       return 'skipped';
     }
     try {
-      const channel = await ctx.client.channels.fetch(settings.channelId);
-      if (!channel || !channel.isTextBased() || channel.isDMBased() || !('send' in channel) || channel.guildId !== guildId) {
-        log.warn(`[daily] ${guildId}: channel ${settings.channelId} is missing or not a guild text channel`);
-        return 'permanent';
-      }
+      const channel = await fetchChannel(guildId, settings.channelId);
+      if (!channel) return 'permanent';
       const entry = replacements.get(guildId);
       const replaced = entry && entry.dayKey === problem.dayKey ? entry.problem : undefined;
       const oldId = replaced?.messageId ?? null;
@@ -239,6 +260,65 @@ export function createDailyService(ctx: BotContext, opts: DailyServiceOptions = 
     const prev = failures.get(guildId);
     failures.set(guildId, { dayKey, count: prev && prev.dayKey === dayKey ? prev.count + 1 : 1 });
   };
+
+  /** Announce the main problem outside the timer job, re-arming the timer (with backoff if it failed). */
+  async function announceMain(problem: DailyProblem): Promise<AnnounceResult> {
+    const { guildId } = problem;
+    const result = await announce(problem);
+    if (result === 'transient') noteFailure(guildId, problem.dayKey);
+    if (running && isActive(ctx.db.settings.get(guildId))) arm(guildId, result === 'transient');
+    return result;
+  }
+
+  /** Posts a saved extra once. Never throws, never retries. */
+  async function postExtra(problem: DailyProblem, extraNumber: number): Promise<void> {
+    const { guildId, dayKey, titleSlug } = problem;
+    const { channelId } = ctx.db.settings.get(guildId);
+    if (channelId === null) {
+      log.warn(`[daily] ${guildId}: no channel configured, extra ${titleSlug} stays unposted`);
+      return;
+    }
+    try {
+      const channel = await fetchChannel(guildId, channelId);
+      if (!channel) return;
+      const message = await channel.send(buildExtraAnnouncement(problem, extraNumber));
+      ctx.db.extras.setMessageId(guildId, dayKey, titleSlug, message.id);
+    } catch (err) {
+      log.warn(`[daily] ${guildId}: could not post extra ${titleSlug} of ${dayKey}`, err);
+    }
+  }
+
+  async function addExtraNow(guildId: string): Promise<DailyProblem | null> {
+    const main = await getOrCreate(guildId, false);
+    if (main.messageId === null && (await announceMain(main)) === 'transient') return null;
+
+    const extras = ctx.db.extras.list(guildId, main.dayKey);
+    if (extras.length >= MAX_EXTRAS_PER_DAY) return null;
+    const picked = await pick(ctx.db.settings.get(guildId), {
+      never: [main.titleSlug, ...extras.map((p) => p.titleSlug)],
+    });
+
+    // The day may have rolled over while LeetCode answered: never attach an extra to a finished day.
+    const { rotateHour } = ctx.db.settings.get(guildId);
+    const current = resolveWindow(ctx.db.daily, guildId, rotateHour, nowS()).existing;
+    if (!current || current.dayKey !== main.dayKey) return null;
+
+    const extra: DailyProblem = {
+      guildId,
+      dayKey: current.dayKey,
+      windowStart: current.windowStart,
+      windowEnd: current.windowEnd,
+      titleSlug: picked.titleSlug,
+      frontendId: picked.frontendId,
+      title: picked.title,
+      difficulty: picked.difficulty,
+      url: picked.url,
+      messageId: null,
+    };
+    ctx.db.extras.add(extra);
+    await postExtra(extra, extras.length + 1);
+    return ctx.db.extras.list(guildId, extra.dayKey).find((p) => p.titleSlug === extra.titleSlug) ?? extra;
+  }
 
   /** The timer / catch-up job: make sure the current window has a problem and that it was announced. */
   async function syncGuild(guildId: string): Promise<void> {
@@ -304,6 +384,17 @@ export function createDailyService(ctx: BotContext, opts: DailyServiceOptions = 
       });
     },
 
+    addExtra(guildId) {
+      return enqueue(guildId, async () => {
+        try {
+          return await addExtraNow(guildId);
+        } catch (err) {
+          log.error(`[daily] ${guildId}: addExtra failed`, err);
+          return null;
+        }
+      });
+    },
+
     rotate(guildId, rotateOpts = {}) {
       const force = rotateOpts.force === true;
       const shouldAnnounce = rotateOpts.announce !== false;
@@ -315,11 +406,7 @@ export function createDailyService(ctx: BotContext, opts: DailyServiceOptions = 
           log.error(`[daily] ${guildId}: rotate failed`, err);
           return null;
         }
-        if (shouldAnnounce) {
-          const result = await announce(problem);
-          if (result === 'transient') noteFailure(guildId, problem.dayKey);
-          if (running && isActive(ctx.db.settings.get(guildId))) arm(guildId, result === 'transient');
-        }
+        if (shouldAnnounce) await announceMain(problem);
         return ctx.db.daily.get(guildId, problem.dayKey) ?? problem;
       });
     },

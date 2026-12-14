@@ -1,5 +1,6 @@
 import { EmbedBuilder, MessageFlags, SlashCommandBuilder } from 'discord.js';
-import { buildStatusView, getSolveChecker } from '../services/solve/index.js';
+import { DIFFICULTY_COLOR, RETIRED_COLOR } from '../services/daily/embed.js';
+import { buildProgressViews, buildStatusView, getSolveChecker, type ProgressView } from '../services/solve/index.js';
 import { defineCommand } from './_define.js';
 
 const TEXT = {
@@ -11,6 +12,17 @@ const TEXT = {
 
 const EMBED_COLOR = 0xffa116; // LeetCode orange
 const NO_PING = { parse: [] as never[] };
+
+/** Multi-problem layout: the announcements' muted per-difficulty colors. */
+function progressEmbed(view: ProgressView): EmbedBuilder {
+  const embed = new EmbedBuilder()
+    .setColor(view.difficulty ? DIFFICULTY_COLOR[view.difficulty] : RETIRED_COLOR)
+    .setTitle(view.title)
+    .setDescription(view.description);
+  if (view.url) embed.setURL(view.url);
+  if (view.footer) embed.setFooter({ text: view.footer });
+  return embed;
+}
 
 export default defineCommand({
   data: new SlashCommandBuilder().setName('status').setDescription(TEXT.description).setDMPermission(false),
@@ -25,6 +37,11 @@ export default defineCommand({
       const report = await getSolveChecker(ctx).checkGuild(guildId);
       if (!report.problem) {
         await interaction.editReply({ content: TEXT.noProblem, allowedMentions: NO_PING });
+        return;
+      }
+      if (report.extras.length > 0) {
+        const embeds = buildProgressViews(report.problem, report.users, report.extras).map(progressEmbed);
+        await interaction.editReply({ embeds, allowedMentions: NO_PING });
         return;
       }
       const view = buildStatusView(report.problem, report.users);

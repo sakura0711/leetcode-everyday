@@ -55,6 +55,7 @@ docker compose logs -f
 | `/status` | 查看今天誰完成了 |
 | `/daily today` | 顯示今天的題目 |
 | `/daily rotate` | 換一題（需「管理伺服器」權限） |
+| `/daily add` | 保留今天的題目，再加發一題（需「管理伺服器」權限，每天最多加 5 題） |
 | `/settings` | 頻道、難度、換題時間、提及身分組、啟用停用（需「管理伺服器」權限） |
 | `/ping` | 確認 bot 在線 |
 

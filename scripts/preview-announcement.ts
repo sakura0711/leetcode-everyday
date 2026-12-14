@@ -1,6 +1,6 @@
 // Prints the Discord payloads of the daily announcement for sample problems, so they can be eyeballed.
 // Run: npx tsx scripts/preview-announcement.ts
-import { buildAnnouncement, buildRetiredMessage, messageUrl } from '../src/services/daily/embed.js';
+import { buildAnnouncement, buildExtraAnnouncement, buildRetiredMessage, messageUrl } from '../src/services/daily/embed.js';
 import type { DailyProblem } from '../src/types.js';
 
 const GUILD = '111111111111111111';
@@ -44,3 +44,4 @@ show('2. Forced replacement: new message (no role ping)', buildAnnouncement(newP
   messageUrl: messageUrl(GUILD, CHANNEL, oldProblem.messageId!),
 }));
 show('3. Forced replacement: old message edit (retired)', buildRetiredMessage(oldProblem, newProblem, messageUrl(GUILD, CHANNEL, newProblem.messageId!)));
+show('4. Extra problem (/daily add)', buildExtraAnnouncement(newProblem, 1));

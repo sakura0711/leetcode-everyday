@@ -3,6 +3,7 @@ import { describe, test } from 'node:test';
 import { MessageFlags, PermissionFlagsBits } from 'discord.js';
 import type { BotContext } from '../context.js';
 import type { DailyProblem, GuildSettings } from '../types.js';
+import { nowSec } from '../utils/time.js';
 import daily from './daily.js';
 
 const problem: DailyProblem = {
@@ -19,13 +20,15 @@ const problem: DailyProblem = {
 };
 
 function setup(opts: {
-  sub: 'today' | 'rotate';
+  sub: 'today' | 'rotate' | 'add';
   manageGuild?: boolean;
   guildId?: string | null;
   settings?: Partial<GuildSettings>;
   ensureToday?: DailyProblem | null;
   rotate?: DailyProblem | null;
   before?: DailyProblem | null;
+  extras?: DailyProblem[];
+  addExtra?: DailyProblem | null;
 }) {
   const calls: string[] = [];
   const replies: { kind: string; payload: any }[] = [];
@@ -39,8 +42,13 @@ function setup(opts: {
     ...opts.settings,
   };
   const ctx = {
-    db: { settings: { get: () => settings }, daily: { latest: () => opts.before ?? null } },
+    db: {
+      settings: { get: () => settings },
+      daily: { latest: () => opts.before ?? null },
+      extras: { list: () => opts.extras ?? [] },
+    },
     daily: {
+      addExtra: async () => (calls.push('addExtra'), opts.addExtra ?? null),
       ensureToday: async () => (calls.push('ensureToday'), opts.ensureToday ?? null),
       rotate: async (_g: string, o: unknown) => (calls.push(`rotate:${JSON.stringify(o)}`), opts.rotate ?? null),
     },
@@ -58,11 +66,11 @@ function setup(opts: {
 }
 
 describe('/daily definition', () => {
-  test('guild-only with today and rotate subcommands', () => {
+  test('guild-only with today, rotate and add subcommands', () => {
     const json = daily.data.toJSON() as { name: string; dm_permission?: boolean; options?: { name: string }[] };
     assert.equal(json.name, 'daily');
     assert.equal(json.dm_permission, false);
-    assert.deepEqual(json.options?.map((o) => o.name), ['today', 'rotate']);
+    assert.deepEqual(json.options?.map((o) => o.name), ['today', 'rotate', 'add']);
   });
 });
 
@@ -153,5 +161,70 @@ describe('/daily rotate', () => {
     await b.run();
     assert.deepEqual(b.calls, []);
     assert.match(b.replies[0]?.payload.content, /停用/);
+  });
+});
+
+describe('/daily today with extras', () => {
+  test('one embed for the main problem and one per extra, each with its own jump link', async () => {
+    const extras = [
+      { ...problem, titleSlug: 'b', frontendId: '2', title: 'B', messageId: 'm2' },
+      { ...problem, titleSlug: 'c', frontendId: '3', title: 'C', messageId: null },
+    ];
+    const t = setup({ sub: 'today', ensureToday: { ...problem, messageId: 'm1' }, extras });
+    await t.run();
+    const embeds = t.replies[1]?.payload.embeds.map((e: any) => e.toJSON());
+    assert.deepEqual(embeds.map((e: any) => e.title), ['#1 Two Sum', '#2 B', '#3 C']);
+    assert.match(embeds[0].description, /channels\/g1\/c1\/m1/);
+    assert.match(embeds[1].description, /加題 1 .*channels\/g1\/c1\/m2/);
+    assert.match(embeds[2].description, /加題 2$/);
+  });
+});
+
+describe('/daily add', () => {
+  const extra = { ...problem, titleSlug: 'b', frontendId: '2', title: 'B', messageId: 'm2' };
+  const running = { ...problem, windowEnd: nowSec() + 3600 };
+  const five = Array.from({ length: 5 }, (_, i) => ({ ...extra, titleSlug: `x${i}` }));
+
+  test('without Manage Server: refused, nothing added', async () => {
+    const t = setup({ sub: 'add', manageGuild: false, addExtra: extra });
+    await t.run();
+    assert.deepEqual(t.calls, []);
+    assert.match(t.replies[0]?.payload.content, /管理伺服器/);
+    assert.equal(t.replies[0]?.payload.flags, MessageFlags.Ephemeral);
+  });
+
+  test('disabled / no channel: refused before adding', async () => {
+    for (const settings of [{ enabled: false }, { channelId: null }]) {
+      const t = setup({ sub: 'add', manageGuild: true, settings });
+      await t.run();
+      assert.deepEqual(t.calls, []);
+      assert.equal(t.replies[0]?.kind, 'reply');
+    }
+  });
+
+  test('success: ephemeral reply with the position in today', async () => {
+    const t = setup({ sub: 'add', manageGuild: true, addExtra: extra, extras: [extra] });
+    await t.run();
+    assert.deepEqual(t.calls, ['addExtra']);
+    assert.equal(t.replies[0]?.payload.flags, MessageFlags.Ephemeral);
+    assert.equal(t.replies[1]?.payload.content, '已加題：#2 B（今日第 2 題）');
+  });
+
+  test('saved but not posted: says so', async () => {
+    const t = setup({ sub: 'add', manageGuild: true, addExtra: { ...extra, messageId: null } });
+    await t.run();
+    assert.match(t.replies[1]?.payload.content, /無法發送到頻道/);
+  });
+
+  test('limit and failure have different messages', async () => {
+    const full = setup({ sub: 'add', manageGuild: true, addExtra: null, before: running, extras: five });
+    await full.run();
+    assert.match(full.replies[1]?.payload.content, /上限（5 題）/);
+    const failed = setup({ sub: 'add', manageGuild: true, addExtra: null, before: running, extras: [] });
+    await failed.run();
+    assert.match(failed.replies[1]?.payload.content, /加題失敗/);
+    const stale = setup({ sub: 'add', manageGuild: true, addExtra: null, before: { ...problem, windowEnd: 2 }, extras: five });
+    await stale.run();
+    assert.match(stale.replies[1]?.payload.content, /加題失敗/, 'yesterday being full is not today being full');
   });
 });
